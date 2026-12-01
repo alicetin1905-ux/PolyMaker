@@ -12,6 +12,7 @@ from typing import Callable
 
 from .api import Market, PolymarketAPI
 from .events import EventLog, write_json_atomic
+from .notify import Notifier
 from .paper import PaperExchange
 from .rewards import our_share
 from .risk import MarkoutTracker, UnrestTracker, plan_rotation
@@ -37,12 +38,22 @@ class BotConfig:
     # 3. rotation
     rotate_hours: float = 24.0  # look for better markets every N hours (0 = off)
     target_markets: int = 0  # how many markets to trade (0 = keep the starting number)
+    # active exit: stop waiting for a buyer and trade at the best price
+    exit_mult: float = 2.0  # blocked market whose loss grew past exit_mult x max_loss (0 = off)
+    endgame: float = 0.92  # price beyond this (or below 1 - this) while we hold the losing side (0 = off)
+    exit_days_before_end: float = 1.0  # close everything this close to the end date
+    # notifications
+    daily_hour: int = 21  # local hour for the daily summary push (-1 = off)
 
 
 class PaperBot:
     def __init__(self, api: PolymarketAPI, markets: list[Market], ex: PaperExchange, scfg: StrategyConfig,
-                 bcfg: BotConfig, rescan: Callable[[], list[Market]] | None = None, last_rotation: float | None = None):
+                 bcfg: BotConfig, rescan: Callable[[], list[Market]] | None = None, last_rotation: float | None = None,
+                 notifier: Notifier | None = None):
         self.api, self.markets, self.ex, self.scfg, self.bcfg = api, markets, ex, scfg, bcfg
+        self.notify = notifier or Notifier(None)
+        self._status_checked: dict[str, float] = {}  # condition_id -> last time we asked if the market is decided
+        self._daily_sent = time.strftime("%Y-%m-%d") if time.localtime().tm_hour >= bcfg.daily_hour else ""
         self.rescan = rescan
         self.target = bcfg.target_markets or len(markets)
         self.paused_until: dict[str, float] = {}
@@ -96,6 +107,8 @@ class PaperBot:
         ps.block_reason = reason
         print(f"  ! {m.slug}: GEBLOKKEERD ({reason}: {detail}) tot {time.strftime('%d-%m %H:%M', time.localtime(ps.blocked_until))}")
         self.events.emit("block", m=m.slug, reason=reason, detail=detail, until=ps.blocked_until)
+        self.notify.send(f"Markt geblokkeerd ({reason})", f"{m.question}\n{detail}\nDe bot stapt hier {self.bcfg.block_hours:.0f} uur alleen nog uit.",
+                         priority=4, tags="no_entry")
 
     def _risk_checks(self, m: Market, ps, mid: float, now: float) -> None:
         if ps.blocked_until and now >= ps.blocked_until:  # block expired: start counting afresh
@@ -118,12 +131,14 @@ class PaperBot:
         dt = 0.0 if self.last_tick is None else min(now - self.last_tick, 3 * self.bcfg.interval)
         self.last_tick = now
         self._maybe_rotate(now)
+        self._settle_retired(now)
         books = self.api.books([m.yes_token for m in self.markets])
-        for m in self.markets:
+        for m in list(self.markets):
             b = books.get(m.yes_token)
             if not b or b.mid is None:
                 self.events.emit("scan", m=m.slug, mid=None)
                 self.live_markets.setdefault(m.slug, {}).update(status="geen boek")
+                self._check_resolution(m, now)  # no order book: maybe the market was decided
                 continue
             ps = self.ex.p(m.condition_id)
             ps.slug, ps.question = m.slug, m.question
@@ -163,12 +178,13 @@ class PaperBot:
             paused = now < self.paused_until.get(m.condition_id, 0)
             ending = days_left < self.bcfg.stop_days_before_end
             blocked = bool(ps.blocked_until)
+            endgame = self._exit_checks(m, ps, b, mid, now, blocked, days_left)
 
             # 4. requote
             q = make_quote(b, ps.net_yes, m.reward_max_spread, m.reward_min_size, self.scfg, recent)
             if paused or ending:
                 q.bid = q.ask = None
-            elif blocked:  # only the order that shrinks the position, never new exposure
+            elif blocked or endgame:  # only the order that shrinks the position, never new exposure
                 net = ps.net_yes
                 if net > 0:
                     q.bid, q.ask_size = None, min(q.ask_size, net)
@@ -193,6 +209,8 @@ class PaperBot:
             mk5, n5 = ps.markout(300)
             if blocked:
                 status = "geblokkeerd"
+            elif endgame:
+                status = "eindfase"
             elif paused:
                 status = "pauze"
             elif ending:
@@ -222,6 +240,116 @@ class PaperBot:
             )
 
         self._log(now)
+        self._maybe_daily(now)
+
+    # ---- decided markets, active exits ----------------------------------------
+    def _resolve(self, cid: str, slug: str, question: str, now: float) -> bool:
+        """Ask Polymarket whether the market is decided; if so settle our position. Rate limited."""
+        if now - self._status_checked.get(cid, 0) < 300:
+            return False
+        self._status_checked[cid] = now
+        try:
+            st = self.api.market_status(cid)
+        except Exception:
+            return False
+        if not st.get("closed") or st.get("winner") not in ("Yes", "No"):
+            return False
+        ps = self.ex.p(cid)
+        net = ps.net_yes
+        yes_wins = st["winner"] == "Yes"
+        pnl = self.ex.settle(cid, yes_wins, now)
+        ps.resolved = "JA" if yes_wins else "NEE"
+        ps.slug, ps.question = ps.slug or slug, ps.question or question
+        print(f"  $ {slug}: markt beslist ({ps.resolved}), positie {net:+.1f} afgerekend: {pnl:+.2f}")
+        self.events.emit("resolved", m=slug, winner=ps.resolved, net=round(net, 2), pnl=round(pnl, 4))
+        if abs(net) > 1e-9:
+            self.notify.send(f"Markt beslist: {ps.resolved} {'+' if pnl >= 0 else '-'}${abs(pnl):.2f}",
+                             f"{question}\nPositie {abs(net):.0f} {'JA' if net > 0 else 'NEE'} afgerekend tegen ${1 if (net > 0) == yes_wins else 0}.",
+                             priority=4, tags="checkered_flag")
+        return True
+
+    def _check_resolution(self, m: Market, now: float) -> None:
+        if self._resolve(m.condition_id, m.slug, m.question, now):
+            self.markets = [x for x in self.markets if x.condition_id != m.condition_id]
+            self.live_markets.pop(m.slug, None)
+            self.markouts.drop(m.condition_id)
+            if self.next_rotation is not None:  # fill the free place soon
+                self.next_rotation = min(self.next_rotation, now + 60)
+
+    def _settle_retired(self, now: float) -> None:
+        """Positions in markets we no longer trade (e.g. after a restart) still get settled when decided."""
+        active = {m.condition_id for m in self.markets}
+        for cid, ps in list(self.ex.pos.items()):
+            if cid in active or abs(ps.net_yes) <= 1e-9 or ps.resolved:
+                continue
+            if now - self._status_checked.get(cid, 0) >= 1800:
+                self._status_checked[cid] = now - 300  # _resolve's own rate limit lets this call through
+                self._resolve(cid, ps.slug or cid, ps.question or ps.slug, now)
+
+    def _take_exit(self, m: Market, ps, b, now: float, why: str) -> None:
+        net = ps.net_yes
+        if abs(net) <= 1e-9:
+            return
+        if net > 0 and b.best_bid is not None:  # sell our YES to the best buyer
+            side, px, depth = "ask", b.best_bid, b.bids[0].size if b.bids else 0
+        elif net < 0 and b.best_ask is not None:  # buy back YES from the best seller (closes our NO)
+            side, px, depth = "bid", b.best_ask, b.asks[0].size if b.asks else 0
+        else:
+            return
+        qty = min(abs(net), depth)
+        if qty < 1:
+            return
+        ps.bid = ps.ask = None
+        pnl = self.ex.take(m.condition_id, side, px, qty, now, f"actief uitstappen: {why}")
+        print(f"  ! {m.slug}: actief uitgestapt ({why}) {qty:.0f} @ {px:.3f}, resultaat {pnl:+.2f}")
+        self.notify.send(f"Actief uitgestapt: {'+' if pnl >= 0 else '-'}${abs(pnl):.2f}",
+                         f"{m.question}\n{why}: {qty:.0f} aandelen @ {px * 100:.1f}c", priority=4, tags="rotating_light")
+
+    def _exit_checks(self, m: Market, ps, b, mid: float, now: float, blocked: bool, days_left: float) -> bool:
+        """Active exits. Returns True when the market is in its end phase (exit-only quoting)."""
+        c = self.bcfg
+        net = ps.net_yes
+        if abs(net) > 1e-9 and days_left < c.exit_days_before_end:
+            self._take_exit(m, ps, b, now, "einddatum nadert")
+            return True
+        if blocked and c.max_loss > 0 and c.exit_mult > 0 and abs(net) > 1e-9:
+            loss = ps.trading_pnl(mid) - ps.loss_base
+            if loss < -c.exit_mult * c.max_loss:
+                self._take_exit(m, ps, b, now, f"verlies {loss:+.2f} dollar, meer dan {c.exit_mult:g}x de grens")
+        if c.endgame > 0 and (mid >= c.endgame or mid <= 1 - c.endgame):
+            losing = (net < 0 and mid >= c.endgame) or (net > 0 and mid <= 1 - c.endgame)
+            if losing:  # the market is heading to a decision against us: get out while it is still worth something
+                self._take_exit(m, ps, b, now, f"koers {mid * 100:.0f}c, beslissing dreigt")
+            return True
+        return False
+
+    def _maybe_daily(self, now: float) -> None:
+        if self.bcfg.daily_hour < 0 or not self.notify.enabled:
+            return
+        lt = time.localtime(now)
+        today = time.strftime("%Y-%m-%d", lt)
+        if lt.tm_hour < self.bcfg.daily_hour or self._daily_sent == today:
+            return
+        self._daily_sent = today
+        inv = self.ex.inventory_value(self.mids)
+        eq, rew = self.ex.cash + inv, self.ex.total_rewards()
+        pnl = eq - self.ex.start_cash
+        day_ago = None
+        try:
+            with open(self.equity_path) as f:
+                for row in csv.DictReader(f):
+                    if float(row["time"]) >= now - 86400:
+                        day_ago = float(row["pnl_total"])
+                        break
+        except (OSError, ValueError, KeyError):
+            pass
+        blocked = sum(1 for x in self.markets if self.ex.p(x.condition_id).blocked_until)
+        lines = [f"Saldo ${eq + rew:,.2f} (totaal {pnl + rew:+.2f})",
+                 f"Handel {pnl:+.2f} · beloningen {rew:+.2f}"]
+        if day_ago is not None:
+            lines.append(f"Afgelopen 24 uur: {pnl + rew - day_ago:+.2f}")
+        lines.append(f"{len(self.markets)} markten, {blocked} geblokkeerd, {self._fills_before + self._n_logged_fills} fills")
+        self.notify.send("PolyMaker dagoverzicht", "\n".join(lines), priority=2, tags="bar_chart")
 
     # ---- fills -> markout tracking -----------------------------------------
     def _register_fills(self) -> None:
@@ -290,7 +418,8 @@ class PaperBot:
                 "slug": ps.slug, "question": ps.question, "net": round(ps.net_yes, 4), "avg": round(ps.avg, 4),
                 "mid": mid, "realized": round(ps.realized, 4), "unrealized": round(ps.unrealized(mid), 4),
                 "rewards": round(ps.rewards, 5), "pnl": round(ps.realized + ps.unrealized(mid) + ps.rewards, 4),
-                "mk5": None if mk5 is None else round(mk5, 3), "mk_n": n5, "status": "uit rotatie",
+                "mk5": None if mk5 is None else round(mk5, 3), "mk_n": n5,
+                "status": f"afgerekend ({ps.resolved})" if ps.resolved else "uit rotatie",
                 "blocked_until": ps.blocked_until or None, "block_reason": ps.block_reason or None,
             })
         return out
@@ -342,7 +471,8 @@ class PaperBot:
                 "kill_move": b.kill_move, "cooldown": b.cooldown, "interval": b.interval,
                 "max_loss": b.max_loss, "block_hours": b.block_hours, "toxic_cents": b.toxic_cents,
                 "toxic_min_fills": b.toxic_min_fills, "rotate_hours": b.rotate_hours if self.rescan else 0,
-                "target_markets": self.target,
+                "target_markets": self.target, "exit_mult": b.exit_mult, "endgame": b.endgame,
+                "notify": self.notify.enabled,
             },
             "rotation": {"last": self.last_rotation, "next": self.next_rotation, "scanning": self._scan_thread is not None},
             "markets": [self.live_markets[m.slug] for m in self.markets if m.slug in self.live_markets],
@@ -367,6 +497,7 @@ class PaperBot:
         signal.signal(signal.SIGINT, lambda *_: setattr(self, "running", False))
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "running", False))
         end = time.time() + self.bcfg.hours * 3600 if self.bcfg.hours else None
+        self.notify.send("PolyMaker gestart", f"Bot draait op {len(self.markets)} markten.", priority=2, tags="robot")
         while self.running and (end is None or time.time() < end):
             t0 = time.time()
             try:

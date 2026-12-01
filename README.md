@@ -55,6 +55,22 @@ Zo zet je het aan (eenmalig):
 
 Uitzetten: `./mac/bot.sh pages-off`. Hoe vaak je Mac publiceert stel je in met `PAGES_EVERY=15 ./mac/bot.sh apply`.
 
+## Meldingen op je telefoon
+De bot stuurt pushberichten via de gratis app **ntfy** (iPhone en Android): bij een geblokkeerde markt,
+actief uitstappen, een beslist markt, bij het opstarten, en elke avond om 21:00 een dagoverzicht.
+
+```bash
+./mac/bot.sh notify       # maakt een geheim onderwerp, toont de stappen en stuurt een testmelding
+./mac/bot.sh notify-off   # meldingen uit
+```
+In de ntfy-app tik je op **+** en vul je het onderwerp in. Houd het geheim: wie het kent, kan je meldingen lezen.
+
+**Waakhond:** valt je Mac stil (uit, slaapstand, geen internet), dan kan hij zelf niets meer sturen.
+Daarom controleert GitHub elk half uur of de online versie nog bijwerkt
+(`.github/workflows/watchdog.yml`). Is die meer dan 45 minuten oud, dan krijg je een melding
+(daarna elke 6 uur een herinnering). Aanzetten: zet hetzelfde onderwerp op GitHub als geheim
+**NTFY_TOPIC** (Settings → Secrets and variables → Actions → New repository secret).
+
 ## 24/7 op een Mac (mini)
 ```bash
 git clone https://github.com/alicetin1905-ux/PolyMaker.git && cd PolyMaker
@@ -68,6 +84,7 @@ De bot start dan automatisch, ook na een herstart of crash, en gaat verder waar 
 | `./mac/bot.sh log` | live meekijken |
 | `./mac/bot.sh dashboard` | dashboard openen + adres voor je telefoon |
 | `./mac/bot.sh pages` / `pages-off` | online versie op GitHub Pages aan/uit |
+| `./mac/bot.sh notify` / `notify-off` | meldingen op je telefoon aan/uit |
 | `./mac/bot.sh config` | huidige instellingen tonen |
 | `./mac/bot.sh apply` | gewijzigde SIZE / MAX_POS / SPREAD toepassen, resultaten lopen door |
 | `./mac/bot.sh stop` / `start` | pauzeren / hervatten |
@@ -90,6 +107,7 @@ Je geeft alleen op wat je wilt wijzigen. Instellingen worden onthouden in `bot.c
 | `PAGES_EVERY` | 10 | online versie elke N minuten bijwerken (min. 6) | apply |
 | `MAX_LOSS` | 3 | blokkeer een markt 24 uur na zoveel dollar handelsverlies (0 = uit) | apply |
 | `ROTATE_HOURS` | 24 | elke N uur betere markten zoeken (0 = uit) | apply |
+| `NTFY_TOPIC` | (leeg) | onderwerp voor meldingen; maak er een met `./mac/bot.sh notify` | notify |
 
 \* Eist een markt meer aandelen voor de beloning (bijvoorbeeld 100), dan gebruikt de bot dat minimum.
 
@@ -129,6 +147,15 @@ Python 3.9 of nieuwer is nodig. Heb je dat nog niet: `xcode-select --install`.
    - **Afstand bij onrust** (`--vol-factor`, standaard 0,5): de orders staan minstens de helft van de
      koersuitslag van de afgelopen 10 minuten van de middenprijs (maximaal 2× de beloningsband).
      In een onrustige markt staat de agressieve stand (`--join`) niet vooraan.
+   - **Actief uitstappen**: loopt het verlies in een geblokkeerde markt verder op dan 2× de grens
+     (`--exit-mult`), dan verkoopt de bot direct tegen de beste prijs in plaats van te wachten.
+     Ook in de **eindfase** (koers boven 92¢ of onder 8¢, `--endgame`) stapt hij uit als hij aan de
+     verliezende kant zit, en vlak voor de einddatum sluit hij alles.
+   - **Afgelopen markten**: is een markt beslist, dan rekent de bot de positie af tegen $1 of $0,
+     haalt hij de markt uit de lijst en zoekt hij een vervanger. Ook oude posities in markten waar hij
+     niet meer in handelt worden zo afgerekend.
+   - **Markten met een vast beslismoment** (stemmingen, uitslagbakjes, benchmark-drempels) slaat de
+     scanner over.
 5. **Markten verversen** (`--rotate-hours`, standaard 24): de scanner zoekt op de achtergrond opnieuw.
    Markten zonder positie die niet meer bij de besten horen of geblokkeerd zijn, worden vervangen.
    Markten met een positie blijven tot de positie weg is. Uit bij `--slug`.

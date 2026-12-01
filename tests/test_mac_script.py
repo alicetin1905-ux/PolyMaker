@@ -39,7 +39,7 @@ class MacScriptTests(unittest.TestCase):
                 os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
             open(os.path.join(agents, "local.polymarket-mm.plist"), "w").close()  # "installed"
             open(os.path.join(agents, "local.polymarket-mm-pages.plist"), "w").close()  # pages enabled
-            env = dict(os.environ, HOME=home, PATH=bindir + os.pathsep + os.environ["PATH"])
+            env = dict(os.environ, HOME=home, PATH=bindir + os.pathsep + os.environ["PATH"], NTFY_TOPIC="polymaker-abcd1234")
             r = subprocess.run(["bash", script, "apply"], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             seen = set()
@@ -47,8 +47,10 @@ class MacScriptTests(unittest.TestCase):
                 with open(os.path.join(agents, fname), "rb") as f:
                     args = plistlib.load(f)["ProgramArguments"]
                 cli = args[args.index("mm") + 1:]
-                build_parser().parse_args(cli)  # exits (SystemExit) on unknown or bad arguments
+                ns = build_parser().parse_args(cli)  # exits (SystemExit) on unknown or bad arguments
                 seen.add(cli[0])
+                if cli[0] == "paper":
+                    self.assertEqual(ns.ntfy_topic, "polymaker-abcd1234")
             self.assertEqual(seen, {"paper", "dashboard", "publish"})
 
 

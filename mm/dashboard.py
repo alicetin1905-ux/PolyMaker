@@ -127,7 +127,7 @@ class Hub:
             except FileNotFoundError:
                 pass
 
-    HISTORY_TYPES = {"fill", "trades", "pause", "block", "unblock", "rotate", "candidate", "scan_done", "error"}
+    HISTORY_TYPES = {"fill", "trades", "pause", "block", "unblock", "rotate", "resolved", "candidate", "scan_done", "error"}
 
     def tail_events(self) -> None:
         path = os.path.join(self.log_dir, "events.jsonl")

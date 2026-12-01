@@ -19,6 +19,11 @@ _DATE_WINDOW = re.compile(
 )
 # jump on one known moment: token launch day ("FDV above $X one day after launch"), central-bank decisions
 _EVENT_JUMP = re.compile(r"\bFDV\b|after launch|\bFed\b|\bFOMC\b|rate (cut|hike)", re.IGNORECASE)
+# decided at one unpredictable moment: a vote (count), or a benchmark score crossing a threshold
+_DECISION = re.compile(
+    r"\b\d+\s*[-–]\s*\d+\s+votes?\b|\bvotes?\b|\bhighest score\b|\bscore\b.*\b(or higher|or more|at least)\b",
+    re.IGNORECASE,
+)
 _LIVE_KEYWORDS = re.compile(
     r"\b(vs\.?|versus|o/u|over/under|spread:|halftime|1st half|map \d|game \d|set \d|tweet|tweets|say .* during)\b",
     re.IGNORECASE,
@@ -81,6 +86,8 @@ def static_reject(m: Market, f: Filters) -> str | None:
         return "sport/live-event"
     if f.exclude_date_windows and _EVENT_JUMP.search(m.question):
         return "lancering/rentebesluit"
+    if f.exclude_date_windows and _DECISION.search(m.question):
+        return "stemming/scoredrempel"
     return None
 
 

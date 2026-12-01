@@ -20,8 +20,12 @@ def mk_book(bid, ask, tick=0.01):
 
 
 class FakeAPI:
-    def __init__(self, books):
+    def __init__(self, books, status=None):
         self._books = books
+        self.status = status or {}
+
+    def market_status(self, cid):
+        return self.status.get(cid, {"closed": False, "accepting_orders": True, "winner": None})
 
     def books(self, tokens):
         return {t: self._books[t] for t in tokens if t in self._books}
@@ -82,19 +86,21 @@ class RotationTests(unittest.TestCase):
         self.assertEqual([m.slug for m in added], ["E"])  # D is blocked
 
 
-class BotRiskTests(unittest.TestCase):
-    def make_bot(self, books, markets, **cfg):
+class BotTestBase(unittest.TestCase):
+    def make_bot(self, books, markets, status=None, **cfg):
         d = tempfile.mkdtemp()
         ex = PaperExchange(1000)
-        bot = PaperBot(FakeAPI(books), markets, ex, StrategyConfig(order_size=30, max_position=400, vol_factor=0),
+        bot = PaperBot(FakeAPI(books, status), markets, ex, StrategyConfig(order_size=30, max_position=400, vol_factor=0),
                        BotConfig(log_dir=d, print_every=10**9, **cfg))
         return bot, ex
 
+
+class BotRiskTests(BotTestBase):
     def test_loss_limit_blocks_and_only_exits(self):
         m = mk_market("hegseth")
         bot, ex = self.make_bot({m.yes_token: mk_book(0.49, 0.51)}, [m], max_loss=3.0)
         ps = ex.p(m.condition_id)
-        ps.yes, ps.avg = 200, 0.56  # bought at 56c, now 50c: -12 dollar open
+        ps.yes, ps.avg = 200, 0.52  # bought at 52c, now 50c: -4 dollar open (between 1x and 2x the limit)
         bot.tick()
         self.assertGreater(ps.blocked_until, time.time())
         self.assertEqual(ps.block_reason, "verlies")
@@ -134,6 +140,73 @@ class BotRiskTests(unittest.TestCase):
         self.assertEqual([m.slug for m in bot.markets], ["a", "c"])
         self.assertEqual([m.slug for m in removed], ["b"])
         self.assertIsNone(ex.p(b.condition_id).bid)  # orders of b cancelled
+
+
+class ExitAndResolutionTests(BotTestBase):
+    def test_active_exit_when_loss_keeps_growing(self):
+        m = mk_market("hegseth")
+        bot, ex = self.make_bot({m.yes_token: mk_book(0.49, 0.51)}, [m], max_loss=3.0, exit_mult=2.0)
+        ps = ex.p(m.condition_id)
+        ps.yes, ps.avg = 200, 0.56  # -12 dollar: past 2x the limit
+        bot.tick()
+        self.assertEqual(ps.net_yes, 0)  # sold at the best bid
+        self.assertEqual(ex.fills[-1].price, 0.49)
+        self.assertIn("actief uitstappen", ex.fills[-1].reason)
+        self.assertAlmostEqual(ps.realized, 200 * (0.49 - 0.56))
+
+    def test_endgame_exit_on_losing_side(self):
+        m = mk_market("hle")
+        bot, ex = self.make_bot({m.yes_token: mk_book(0.94, 0.96)}, [m], max_loss=0, endgame=0.92)
+        ps = ex.p(m.condition_id)
+        ps.no, ps.avg = 30, 0.40  # short YES (holding NO) while YES heads to $1
+        bot.tick()
+        self.assertEqual(ps.net_yes, 0)
+        self.assertEqual(bot.live_markets[m.slug]["status"], "eindfase")
+        self.assertAlmostEqual(ps.realized, -30 * (0.96 - 0.40))  # bought back at the best ask
+
+    def test_endgame_keeps_winning_side(self):
+        m = mk_market("winner")
+        bot, ex = self.make_bot({m.yes_token: mk_book(0.94, 0.96)}, [m], max_loss=0, endgame=0.92)
+        ps = ex.p(m.condition_id)
+        ps.yes, ps.avg = 30, 0.40  # YES heading to $1: keep it, but no new exposure
+        bot.tick()
+        self.assertEqual(ps.yes, 30)
+        self.assertIsNone(ps.bid)
+
+    def test_exit_before_end_date(self):
+        m = mk_market("ends")
+        m.end_date = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        bot, ex = self.make_bot({m.yes_token: mk_book(0.49, 0.51)}, [m], max_loss=0)
+        ex.p(m.condition_id).yes = 50
+        bot.tick()
+        self.assertEqual(ex.p(m.condition_id).net_yes, 0)
+
+    def test_decided_market_is_settled_and_dropped(self):
+        a, b = mk_market("decided"), mk_market("other")
+        status = {a.condition_id: {"closed": True, "accepting_orders": False, "winner": "Yes"}}
+        bot, ex = self.make_bot({b.yes_token: mk_book(0.49, 0.51)}, [a, b], status=status)  # no book for a
+        ps = ex.p(a.condition_id)
+        ps.no, ps.avg = 30, 0.40  # NO side: worth $0 now
+        cash0 = ex.cash
+        bot.tick()
+        self.assertEqual(ps.net_yes, 0)
+        self.assertEqual(ps.resolved, "JA")
+        self.assertAlmostEqual(ex.cash, cash0)  # NO shares paid nothing
+        self.assertAlmostEqual(ps.realized, -30 * (1 - 0.40))
+        self.assertEqual([m.slug for m in bot.markets], ["other"])
+        self.assertTrue(any(r["slug"] == "decided" and r["status"].startswith("afgerekend") for r in bot._retired()))
+
+    def test_retired_position_settled(self):
+        m = mk_market("live")
+        old = mk_market("old")
+        status = {old.condition_id: {"closed": True, "accepting_orders": False, "winner": "No"}}
+        bot, ex = self.make_bot({m.yes_token: mk_book(0.49, 0.51)}, [m], status=status)
+        ps = ex.p(old.condition_id)
+        ps.no, ps.avg, ps.slug, ps.question = 20, 0.70, old.slug, old.question  # NO bought at 30c
+        cash0 = ex.cash
+        bot.tick()
+        self.assertEqual(ps.resolved, "NEE")
+        self.assertAlmostEqual(ex.cash, cash0 + 20)  # each NO share paid $1
 
 
 if __name__ == "__main__":

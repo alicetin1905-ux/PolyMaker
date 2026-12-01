@@ -29,6 +29,16 @@ class FilterTests(unittest.TestCase):
             self.assertEqual(static_reject(mk(q), Filters()), "lancering/rentebesluit", q)
         self.assertIsNone(static_reject(mk("Will Federico Chiesa score?"), Filters(exclude_sports_live=False)))
 
+    def test_decision_moments(self):
+        for q in ["36-38 votes for Chuck Schumer for Senate Democratic Leader?",
+                  "Will the highest score achieved on Humanity’s Last Exam in 2026 be 65% or higher?",
+                  "Will GPT Astra 6.1+ debut at a score of at least 1440?"]:
+            self.assertEqual(static_reject(mk(q), Filters()), "stemming/scoredrempel", q)
+        for q in ["Will the peak RONI for the 2026–27 El Niño be at least 2.25 but below 2.5?",
+                  "Will Gavin Newsom announce a Presidential run before 2028?",
+                  "Will the 5-year Treasury yield dip below 4.40% before 2027?"]:
+            self.assertIsNone(static_reject(mk(q), Filters()), q)
+
     def test_ending_soon_and_sports(self):
         self.assertIn("eindigt", static_reject(mk("Will X happen?", days=10), Filters()))
         self.assertEqual(static_reject(mk("Lakers vs. Celtics"), Filters()), "sport/live-event")

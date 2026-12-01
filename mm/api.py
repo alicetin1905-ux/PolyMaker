@@ -116,6 +116,12 @@ class PolymarketAPI:
     def book(self, token_id: str) -> Book:
         return parse_book(self._req("GET", f"{CLOB}/book", params={"token_id": token_id}))
 
+    def market_status(self, condition_id: str) -> dict:
+        """Is the market still trading, or closed and decided? winner = "Yes"/"No"/None."""
+        d = self._req("GET", f"{CLOB}/markets/{condition_id}")
+        winner = next((t.get("outcome") for t in d.get("tokens") or [] if t.get("winner")), None)
+        return {"closed": bool(d.get("closed")), "accepting_orders": bool(d.get("accepting_orders")), "winner": winner}
+
     # ---- trades --------------------------------------------------------
     def trades(self, condition_id: str, limit: int = 100) -> list[dict]:
         d = self._req("GET", f"{DATA}/trades", params={"condition": condition_id, "limit": limit})

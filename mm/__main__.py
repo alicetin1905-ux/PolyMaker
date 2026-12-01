@@ -8,6 +8,7 @@ import sys
 
 from .api import PolymarketAPI
 from .bot import BotConfig, PaperBot, print_report
+from .notify import Notifier
 from .paper import PaperExchange
 from .scanner import Filters, print_table, scan
 from .strategy import StrategyConfig
@@ -50,6 +51,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--toxic-cents", type=float, default=1.0, help="blokkeer als fills na 5 min gemiddeld meer dan X cent tegen je staan (0 = uit)")
     p.add_argument("--toxic-min-fills", type=int, default=5, help="minimaal aantal gemeten fills voor het giftigheidsoordeel")
     p.add_argument("--rotate-hours", type=float, default=24.0, help="elke N uur betere markten zoeken (0 = uit; uit bij --slug)")
+    p.add_argument("--exit-mult", type=float, default=2.0, help="actief uitstappen als het verlies in een geblokkeerde markt groter wordt dan N x --max-loss (0 = uit)")
+    p.add_argument("--endgame", type=float, default=0.92, help="koers boven dit (of onder 1 - dit): niet bijkopen, verliezende kant actief verkopen (0 = uit)")
+    p.add_argument("--ntfy-topic", default="", help="ntfy-onderwerp voor meldingen op je telefoon (leeg = uit)")
+    p.add_argument("--daily-hour", type=int, default=21, help="uur voor het dagoverzicht op je telefoon (-1 = uit)")
+
+    nt = sub.add_parser("notify", help="testmelding naar je telefoon sturen")
+    nt.add_argument("--topic", required=True)
 
     d = sub.add_parser("dashboard", help="web-dashboard (live) voor de bot")
     strat_args(d)
@@ -78,6 +86,16 @@ def main(argv: list[str] | None = None) -> int:
         d = a.log_dir
         print_report(os.path.join(d, "state.json"), os.path.join(d, "equity.csv"), os.path.join(d, "fills.csv"))
         return 0
+
+    if a.cmd == "notify":
+        n = Notifier(a.topic)
+        if not n.enabled:
+            print("Ongeldig onderwerp: 8-64 tekens, alleen letters, cijfers, - en _.")
+            return 1
+        ok = n.send("PolyMaker test", "Meldingen werken. Je krijgt berichten bij blokkades, uitstappen, beslissingen en een dagoverzicht.",
+                    priority=3, tags="white_check_mark", wait=True)
+        print("Testmelding verstuurd." if ok else "Versturen mislukt (geen internet of ntfy.sh niet bereikbaar).")
+        return 0 if ok else 1
 
     if a.cmd == "publish":
         from .publish import run
@@ -152,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     bcfg = BotConfig(interval=a.interval, hours=a.hours, log_dir=a.log_dir, print_every=a.print_every,
                      max_loss=a.max_loss, block_hours=a.block_hours, toxic_cents=a.toxic_cents,
                      toxic_min_fills=a.toxic_min_fills, rotate_hours=a.rotate_hours,
+                     exit_mult=a.exit_mult, endgame=a.endgame, daily_hour=a.daily_hour,
                      target_markets=len(markets) if a.slug else a.markets)
 
     def rescan():  # runs in a background thread: own API session
@@ -159,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         return [c.market for c in found]
 
     PaperBot(api, markets, ex, scfg, bcfg, rescan=None if a.slug else rescan,
-             last_rotation=(saved or {}).get("last_rotation")).run()
+             last_rotation=(saved or {}).get("last_rotation"), notifier=Notifier(a.ntfy_topic)).run()
     return 0
 
 

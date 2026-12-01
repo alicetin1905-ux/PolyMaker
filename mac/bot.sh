@@ -7,6 +7,8 @@
 #   ./mac/bot.sh dashboard   dashboard openen in je browser (adres voor je telefoon staat erbij)
 #   ./mac/bot.sh pages       online versie op GitHub Pages aanzetten (Mac publiceert automatisch)
 #   ./mac/bot.sh pages-off   automatisch publiceren naar GitHub Pages stoppen
+#   ./mac/bot.sh notify      meldingen op je telefoon aanzetten (ntfy-app) + testmelding
+#   ./mac/bot.sh notify-off  meldingen van de bot uitzetten
 #   ./mac/bot.sh config      huidige instellingen tonen
 #   ./mac/bot.sh apply       nieuwe SIZE/MAX_POS/SPREAD toepassen, resultaten blijven doorlopen
 #   ./mac/bot.sh stop        bot stoppen (blijft uit tot 'start')
@@ -26,6 +28,7 @@
 #   PAGES_EVERY=10  online versie elke N minuten bijwerken (minimaal 6) -> werkt ook met apply
 #   MAX_LOSS=3      blokkeer een markt 24 uur na zoveel dollar verlies (0 = uit) -> werkt ook met apply
 #   ROTATE_HOURS=24 elke N uur betere markten zoeken (0 = uit) -> werkt ook met apply
+#   NTFY_TOPIC=...  onderwerp voor meldingen op je telefoon (maak er een met ./mac/bot.sh notify)
 # Voorbeeld:  SIZE=30 MAX_POS=100 ./mac/bot.sh apply
 set -euo pipefail
 
@@ -41,13 +44,15 @@ DPLIST="$HOME/Library/LaunchAgents/$DLABEL.plist"
 PPLIST="$HOME/Library/LaunchAgents/$PLABEL.plist"
 DOMAIN="gui/$(id -u)"
 KEYS="BANKROLL MARKETS SIZE MAX_POS SPREAD MIN_DAYS DASH_PORT DASH_LAN PAGES_EVERY MAX_LOSS ROTATE_HOURS"
+TEXT_KEYS="NTFY_TOPIC"
+ALL_KEYS="$KEYS $TEXT_KEYS"
 
 # ---- settings: defaults < bot.conf < environment --------------------------
-for k in $KEYS; do eval "ENV_$k=\"\${$k:-}\""; done
-BANKROLL=1000; MARKETS=12; SIZE=50; MAX_POS=150; SPREAD=0.5; MIN_DAYS=30; DASH_PORT=8790; DASH_LAN=1; PAGES_EVERY=10; MAX_LOSS=3; ROTATE_HOURS=24
+for k in $ALL_KEYS; do eval "ENV_$k=\"\${$k:-}\""; done
+BANKROLL=1000; MARKETS=12; SIZE=50; MAX_POS=150; SPREAD=0.5; MIN_DAYS=30; DASH_PORT=8790; DASH_LAN=1; PAGES_EVERY=10; MAX_LOSS=3; ROTATE_HOURS=24; NTFY_TOPIC=""
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
-for k in $KEYS; do
+for k in $ALL_KEYS; do
   v="$(eval "echo \"\$ENV_$k\"")"
   [ -n "$v" ] && eval "$k=\"\$v\""
 done
@@ -64,11 +69,12 @@ validate() {
   awk -v s="$SPREAD" 'BEGIN { exit !(s >= 0.05 && s <= 1.0) }' || { echo "SPREAD moet tussen 0.05 en 1.0 liggen"; exit 1; }
   awk -v s="$SIZE" 'BEGIN { exit !(s >= 5) }' || { echo "SIZE moet minimaal 5 zijn (Polymarket-minimum)"; exit 1; }
   awk -v s="$MAX_POS" -v z="$SIZE" 'BEGIN { exit !(s >= z) }' || { echo "MAX_POS moet minimaal SIZE zijn"; exit 1; }
+  if [ -n "$NTFY_TOPIC" ] && ! [[ "$NTFY_TOPIC" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then echo "NTFY_TOPIC: 8-64 tekens, alleen letters, cijfers, - en _"; exit 1; fi
 }
 
 save_conf() {
   : > "$CONF"
-  for k in $KEYS; do echo "$k=$(eval "echo \"\$$k\"")" >> "$CONF"; done
+  for k in $ALL_KEYS; do echo "$k=\"$(eval "echo \"\$$k\"")\"" >> "$CONF"; done
 }
 
 show_conf() {
@@ -81,6 +87,7 @@ show_conf() {
   echo "  Min. looptijd (MIN_DAYS):  $MIN_DAYS dagen"
   echo "  Verliesgrens (MAX_LOSS):   \$$MAX_LOSS per markt (0 = uit)"
   echo "  Verversen (ROTATE_HOURS):  elke $ROTATE_HOURS uur (0 = uit)"
+  if [ -n "$NTFY_TOPIC" ]; then echo "  Meldingen (NTFY_TOPIC):    aan"; else echo "  Meldingen (NTFY_TOPIC):    uit (aanzetten: ./mac/bot.sh notify)"; fi
   if [ "$DASH_LAN" = 1 ]; then echo "  Dashboard:                 poort $DASH_PORT, ook via wifi"; else echo "  Dashboard:                 poort $DASH_PORT, alleen deze Mac"; fi
 }
 
@@ -208,6 +215,7 @@ write_plist() {
     <string>--min-days</string><string>$MIN_DAYS</string>
     <string>--max-loss</string><string>$MAX_LOSS</string>
     <string>--rotate-hours</string><string>$ROTATE_HOURS</string>
+    <string>--ntfy-topic</string><string>$NTFY_TOPIC</string>
     <string>--print-every</string><string>20</string>
     <string>--log-dir</string><string>$LOGS</string>
   </array>
@@ -305,6 +313,35 @@ case "${1:-}" in
     echo
     echo "Daarna (na ~1 minuut) bereikbaar op:  $(pages_url)"
     ;;
+  notify)
+    validate
+    [ -x "$VENV/bin/python" ] || { echo "Eerst installeren: ./mac/bot.sh install"; exit 1; }
+    if [ -z "$NTFY_TOPIC" ]; then
+      NTFY_TOPIC="polymaker-$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 16)"
+      echo "Nieuw geheim onderwerp aangemaakt."
+    fi
+    save_conf
+    echo
+    echo "1. Installeer de gratis app 'ntfy' op je telefoon (App Store / Play Store)."
+    echo "2. Tik op + (Subscribe to topic) en vul dit onderwerp in:"
+    echo
+    echo "      $NTFY_TOPIC"
+    echo
+    echo "   Houd dit onderwerp geheim: wie het kent, kan je meldingen lezen."
+    echo "3. Waakhond (melding als je Mac stilvalt): zet hetzelfde onderwerp op GitHub als geheim:"
+    echo "   https://github.com/$(pages_repo)/settings/secrets/actions/new"
+    echo "   -> Name: NTFY_TOPIC   Secret: $NTFY_TOPIC"
+    echo
+    (cd "$DIR" && "$VENV/bin/python" -m mm notify --topic "$NTFY_TOPIC") || true
+    if [ -f "$PLIST" ]; then stop >/dev/null 2>&1 || true; write_plist; start; fi
+    echo "Meldingen staan aan: blokkades, actief uitstappen, beslissingen, dagoverzicht om 21:00."
+    ;;
+  notify-off)
+    NTFY_TOPIC=""
+    save_conf
+    if [ -f "$PLIST" ]; then stop >/dev/null 2>&1 || true; write_plist; start; fi
+    echo "Meldingen van de bot staan uit (de waakhond op GitHub stopt pas als je het geheim NTFY_TOPIC verwijdert)."
+    ;;
   pages-off)
     pages_stop
     rm -f "$PPLIST"
@@ -351,7 +388,7 @@ case "${1:-}" in
     echo "Automatisch starten verwijderd. Resultaten staan nog in $LOGS"
     ;;
   *)
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

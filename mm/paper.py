@@ -79,6 +79,7 @@ class Position:
     block_reason: str = ""
     loss_base: float = 0.0  # trading P&L when the market was (re)admitted; the loss limit counts from here
     mk: dict = field(default_factory=dict)  # markouts: {"60": [sum_cents*size, size, n], "300": [...]}
+    resolved: str = ""  # "JA"/"NEE" once the market was decided and settled
 
     def trading_pnl(self, mid: float | None) -> float:
         return self.realized + self.unrealized(mid)
@@ -170,6 +171,27 @@ class PaperExchange:
             self.cash += merged
         self.fills.append(Fill(now, cid, o.side, o.price, qty, reason, realized - fee, ps.yes - ps.no, ps.avg))
 
+    def take(self, cid: str, side: str, price: float, qty: float, now: float, reason: str) -> float:
+        """Trade immediately at `price` (taking liquidity, or a settlement at $1/$0). Returns realized P&L."""
+        if qty <= EPS:
+            return 0.0
+        o = Order(side, price, qty, queue_ahead=0.0, placed_at=now)
+        n = len(self.fills)
+        self._execute(cid, o, qty, now, reason)
+        return sum(f.realized for f in self.fills[n:])
+
+    def settle(self, cid: str, yes_wins: bool, now: float) -> float:
+        """A decided market pays $1 per winning share and $0 per losing share."""
+        ps = self.p(cid)
+        payout = 1.0 if yes_wins else 0.0
+        net = ps.net_yes
+        ps.bid = ps.ask = None
+        if abs(net) <= EPS:
+            return 0.0
+        # selling YES / buying back YES at the payout price is exactly the settlement in cash terms
+        side = "ask" if net > 0 else "bid"
+        return self.take(cid, side, payout, abs(net), now, f"afgerekend: {'JA' if yes_wins else 'NEE'} won")
+
     def on_trades(self, cid: str, trades: list[dict], yes_token: str, now: float) -> int:
         """Process real trades (from the data API) against our resting orders."""
         ps = self.p(cid)
@@ -243,7 +265,7 @@ class PaperExchange:
                 cid: {"yes": ps.yes, "no": ps.no, "rewards": ps.rewards, "last_mid": ps.last_mid,
                       "avg": ps.avg, "realized": ps.realized, "slug": ps.slug, "question": ps.question,
                       "blocked_until": ps.blocked_until, "block_reason": ps.block_reason,
-                      "loss_base": ps.loss_base, "mk": ps.mk}
+                      "loss_base": ps.loss_base, "mk": ps.mk, "resolved": ps.resolved}
                 for cid, ps in self.pos.items()
             },
         }
@@ -258,6 +280,7 @@ class PaperExchange:
             ps.slug, ps.question = v.get("slug", ""), v.get("question", "")
             ps.blocked_until, ps.block_reason = v.get("blocked_until", 0.0), v.get("block_reason", "")
             ps.loss_base, ps.mk = v.get("loss_base", 0.0), v.get("mk", {})
+            ps.resolved = v.get("resolved", "")
         self.needs_rebuild = any("avg" not in v for v in d.get("positions", {}).values())
 
     def rebuild_cost_basis(self, fills: list[tuple[str, str, float, float]]) -> None:

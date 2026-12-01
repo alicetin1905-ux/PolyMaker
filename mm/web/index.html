@@ -727,7 +727,8 @@ function handleEvent(ev, quiet = false) {
         const core = $(".core"); if (core) { core.classList.add("fill"); setTimeout(() => core.classList.remove("fill"), 160); }
         const s = $(`.slot[data-slug="${CSS.escape(m)}"]`); if (s) { s.classList.add("fillflash"); setTimeout(() => s.classList.remove("fillflash"), 900); }
       } });
-      feedPush(ev, c, `FILL · ${fillHTML(ev, m)}`);
+      const special = /afgerekend|actief uitstappen/.test(ev.reason || "");
+      feedPush(ev, special ? COLORS.warn : c, `${special ? "⚡ " : ""}FILL · ${fillHTML(ev, m)}${special ? ` <span class="muted">(${esc(ev.reason)})</span>` : ""}`);
       break;
     }
     case "pause":
@@ -763,6 +764,11 @@ function handleEvent(ev, quiet = false) {
     case "block":
       if (home) pulse("signal", COLORS.crit, { size: 5.5, trail: 8 });
       feedPush(ev, COLORS.crit, `⛔ <b>Markt geblokkeerd</b> (${esc(ev.reason)}): ${esc(nameOf(m))} · ${esc(ev.detail || "")} · tot ${ddmm(ev.until)} ${hhmm(ev.until)} alleen nog uitstappen`);
+      refreshSnap();
+      break;
+    case "resolved":
+      if (home && Math.abs(ev.net || 0) > 0) pulse("signal", ev.pnl >= 0 ? COLORS.fillBuy : COLORS.crit, { size: 6, trail: 8 });
+      feedPush(ev, ev.pnl >= 0 ? COLORS.fillBuy : COLORS.crit, `🏁 <b>Markt beslist: ${esc(ev.winner)}</b> · ${esc(nameOf(m))}${Math.abs(ev.net || 0) > 0 ? ` · positie afgerekend → <span class="${cls(ev.pnl)}">${usd(ev.pnl, true)}</span>` : " · geen positie"}`);
       refreshSnap();
       break;
     case "unblock":
@@ -1094,7 +1100,8 @@ function toxHTML(c, n) {
 const hoursText = h => h >= 1 ? `${NF0.format(h)} uur` : `${Math.max(1, Math.round(h * 60))} min`;
 const blockText = m => m.blocked_until ? `${m.block_reason || "geblokkeerd"}, tot ${ddmm(m.blocked_until)} ${hhmm(m.blocked_until)}` : "";
 function statusHTML(s) {
-  const map = { quote: ["on", "quote"], pauze: ["warn", "pauze"], wacht: ["", "wacht"], "geen boek": ["off", "geen boek"], geblokkeerd: ["off", "geblokkeerd"], "uit rotatie": ["", "uit rotatie"] };
+  const map = { quote: ["on", "quote"], pauze: ["warn", "pauze"], wacht: ["", "wacht"], "geen boek": ["off", "geen boek"], geblokkeerd: ["off", "geblokkeerd"], "uit rotatie": ["", "uit rotatie"], eindfase: ["warn", "eindfase"] };
+  if (String(s || "").startsWith("afgerekend")) return `<span class="st">🏁 ${esc(s)}</span>`;
   const [c, t] = map[s] || ["warn", s || "–"];
   return `<span class="st"><span class="led ${c}" style="width:7px;height:7px;${c === "on" ? "animation:none" : ""}"></span>${esc(t)}</span>`;
 }
@@ -1261,11 +1268,12 @@ views.bot = {
       ["Afstand bij onrust", s.vol_factor ? `≥ ${NF1.format(s.vol_factor * 100)}% van de koersuitslag (10 min)` : "uit"],
       ["Markten verversen", s.rotate_hours ? `elke ${hoursText(s.rotate_hours)} (${n0(s.target_markets)} markten)` : "uit"],
       ["Agressief (join)", s.join ? "aan" : "uit"],
+      ["Actief uitstappen", s.exit_mult ? `bij verlies > ${NF1.format(s.exit_mult)}× grens, en in de eindfase (koers > ${NF0.format((s.endgame || 0) * 100)}¢)` : "uit"],
     ].map(([a, b]) => `<dt>${a}</dt><dd>${esc(b)}</dd>`).join("");
   },
   onFeed() {
     const ul = $("#blog"); if (!ul) return;
-    const want = { alles: null, fills: ["fill"], signalen: ["trades", "pause", "block", "unblock"], scanner: ["candidate", "scan_done", "rotate", "rotate_start"], fouten: ["error"] }[this.filter];
+    const want = { alles: null, fills: ["fill"], signalen: ["trades", "pause", "block", "unblock", "resolved"], scanner: ["candidate", "scan_done", "rotate", "rotate_start"], fouten: ["error"] }[this.filter];
     const rows = S.feed.filter(f => !want || want.includes(f.type)).slice(0, 120);
     ul.innerHTML = rows.map(f => `<li><span class="tm">${hhmmss(f.ts)}</span><span class="dot" style="background:${f.color}"></span><span class="tx">${f.html}</span></li>`).join("") || `<li style="display:block"><div class="empty">Niets in deze categorie (sinds het dashboard openging).</div></li>`;
   },

@@ -1,0 +1,55 @@
+# Waakhond: stuurt een melding naar je telefoon (ntfy) als de online versie
+# niet meer bijwerkt, bijvoorbeeld omdat de Mac uit staat, slaapt of geen internet heeft.
+# Aanzetten: zet je ntfy-onderwerp als repository-geheim NTFY_TOPIC
+# (Settings -> Secrets and variables -> Actions -> New repository secret).
+name: watchdog
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"  # elk half uur
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Controleer of de bot nog publiceert
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data/snapshot.json
+        run: |
+          python3 - <<'EOF'
+          import json, os, time, urllib.parse, urllib.request
+
+          topic = os.environ.get("NTFY_TOPIC", "").strip()
+          if not topic:
+              print("Geen NTFY_TOPIC-geheim ingesteld: niets te doen.")
+              raise SystemExit(0)
+          try:
+              with urllib.request.urlopen(f"{os.environ['PAGES_URL']}?t={int(time.time())}", timeout=30) as r:
+                  snap = json.load(r)
+              updated = (snap.get("live") or {}).get("updated") or snap.get("published_at") or 0
+          except Exception as e:  # GitHub Pages itself unreachable: not the Mac's fault, try again next run
+              print(f"Online versie niet te lezen: {e}")
+              raise SystemExit(0)
+          age_min = (time.time() - updated) / 60
+          print(f"Laatste update {age_min:.0f} minuten geleden")
+
+          # melden bij de eerste keer boven 45 min, daarna nog eens per 6 uur
+          stale = age_min >= 45
+          first = 45 <= age_min < 75
+          reminder = age_min >= 360 and (age_min % 360) < 30
+          if stale and (first or reminder):
+              hours = age_min / 60
+              msg = (f"De bot heeft al {hours:.1f} uur niets gepubliceerd. "
+                     "Staat de Mac aan, wakker en verbonden met internet? "
+                     "Controleer op de Mac: ./mac/bot.sh status")
+              q = urllib.parse.urlencode({"title": "PolyMaker staat stil", "priority": "5", "tags": "warning"})
+              req = urllib.request.Request(f"https://ntfy.sh/{topic}?{q}", data=msg.encode(), method="POST")
+              urllib.request.urlopen(req, timeout=30)
+              print("Melding verstuurd.")
+          EOF
